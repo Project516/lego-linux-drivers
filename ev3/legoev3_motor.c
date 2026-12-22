@@ -24,6 +24,7 @@
 #include <linux/debugfs.h>
 #include <linux/device.h>
 #include <linux/iio/consumer.h>
+#include <linux/iio/iio.h>
 #include <linux/module.h>
 #include <linux/slab.h>
 
@@ -36,6 +37,7 @@
 #include <tacho_motor_class.h>
 #include <tacho_motor_helper.h>
 
+#include "ev3_pru.h"
 #include "legoev3_motor.h"
 #include "../motors/ev3_motor.h"
 
@@ -52,6 +54,7 @@ struct legoev3_motor_data {
 	struct rw_semaphore lock;
 	struct lego_device *ldev;
 	struct iio_cb_buffer *cb_buffers;
+	bool busy;
 
 	struct work_struct notify_position_ramp_down_work;
 	struct tm_pid speed_pid;
@@ -77,6 +80,25 @@ struct legoev3_motor_data {
 
 	struct dentry *debug;
 };
+
+static void set_busy(struct legoev3_motor_data *ev3_tm, bool busy)
+{
+	struct iio_channel *channels;
+
+	if (busy == ev3_tm->busy)
+		return;
+
+	ev3_tm->busy = busy;
+	channels = iio_channel_cb_get_channels(ev3_tm->cb_buffers);
+	ev3_pru_tacho_set_busy(channels[0].indio_dev,
+			       channels[0].channel->channel, busy);
+}
+
+/* note: must be called with ev3_tm->lock held for writing */
+static void update_busy(struct legoev3_motor_data *ev3_tm)
+{
+	set_busy(ev3_tm, ev3_tm->state == STATE_RUNNING || ev3_tm->hold_pid_ena);
+}
 
 /* note: must be called with ev3_tm->lock held for writing */
 static void set_duty_cycle(struct legoev3_motor_data *ev3_tm, int duty_cycle)
@@ -155,6 +177,7 @@ static int legoev3_motor_stop(void *context, enum tm_stop_action action)
 	down_write(&ev3_tm->lock);
 
 	ret = __legoev3_motor_stop(ev3_tm, action);
+	update_busy(ev3_tm);
 
 	up_write(&ev3_tm->lock);
 
@@ -295,6 +318,8 @@ static int legoev3_motor_tacho_cb(const void *data, void *p)
 	if (ev3_tm->run_to_pos_active)
 		update_position(ev3_tm);
 
+	update_busy(ev3_tm);
+
 	up_write(&ev3_tm->lock);
 
 	return 0;
@@ -365,6 +390,7 @@ static int legoev3_motor_run_unregulated(void *context, int duty_cycle)
 	ev3_tm->hold_pid_ena = false;
 	set_duty_cycle(ev3_tm, duty_cycle);
 	ev3_tm->state = STATE_RUNNING;
+	update_busy(ev3_tm);
 
 	up_write(&ev3_tm->lock);
 
@@ -423,6 +449,7 @@ static int legoev3_motor_run_regulated(void *context, int speed)
 	ev3_tm->hold_pid_ena = false;
 	ev3_tm->speed_pid.setpoint = speed;
 	ev3_tm->state = STATE_RUNNING;
+	update_busy(ev3_tm);
 
 	up_write(&ev3_tm->lock);
 
@@ -447,6 +474,7 @@ static int legoev3_motor_run_to_pos(void *context, int pos, int speed,
 	ev3_tm->speed_pid.setpoint = speed;
 	ev3_tm->run_to_pos_stop_action = stop_action;
 	ev3_tm->state = STATE_RUNNING;
+	update_busy(ev3_tm);
 
 	up_write(&ev3_tm->lock);
 
@@ -526,6 +554,8 @@ static int legoev3_motor_probe(struct lego_device *ldev)
 	}
 
 	ev3_tm->ldev = ldev;
+	/* The first sample reports the real state. */
+	ev3_tm->busy = true;
 
 	ev3_tm->tm.driver_name = ldev->entry_id->name;
 	ev3_tm->tm.address = ldev->port->address;
@@ -579,6 +609,7 @@ static int legoev3_motor_remove(struct lego_device *ldev)
 	iio_channel_stop_all_cb(ev3_tm->cb_buffers);
 	cancel_work_sync(&ev3_tm->notify_position_ramp_down_work);
 	unregister_tacho_motor(&ev3_tm->tm);
+	set_busy(ev3_tm, false);
 	iio_channel_release_all_cb(ev3_tm->cb_buffers);
 	return 0;
 }

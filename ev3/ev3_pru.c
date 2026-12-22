@@ -22,7 +22,17 @@
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/rpmsg.h>
+#include <linux/spinlock.h>
 #include <linux/types.h>
+
+#include "ev3_pru.h"
+
+/*
+ * Every sample wakes a thread, and 500 of them per second use about a quarter
+ * of the CPU. Only a motor that is under control needs that rate.
+ */
+#define EV3_PRU_TACHO_BUSY_HZ	500
+#define EV3_PRU_TACHO_IDLE_HZ	100
 
 /* from PRU */
 
@@ -77,7 +87,42 @@ struct ev3_tacho_rpmsg_data {
 	struct rpmsg_device *rpdev;
 	struct completion completion;
 	u32 last_value;
+	spinlock_t busy_lock; /* protects busy_channels and sampling_hz */
+	u32 busy_channels;
+	unsigned long sampling_hz;
 };
+
+/**
+ * ev3_pru_tacho_set_busy - choose the sampling rate a motor needs
+ * @indio_dev: The tacho IIO device.
+ * @channel: The motor channel.
+ * @busy: True while the motor driver controls the motor.
+ *
+ * The device samples at the full rate until the first call, and then while any
+ * channel is busy.
+ */
+void ev3_pru_tacho_set_busy(struct iio_dev *indio_dev, unsigned int channel,
+			    bool busy)
+{
+	struct ev3_tacho_rpmsg_data *priv = iio_priv(indio_dev);
+	unsigned long flags, hz;
+
+	spin_lock_irqsave(&priv->busy_lock, flags);
+
+	if (busy)
+		priv->busy_channels |= BIT(channel);
+	else
+		priv->busy_channels &= ~BIT(channel);
+
+	hz = priv->busy_channels ? EV3_PRU_TACHO_BUSY_HZ : EV3_PRU_TACHO_IDLE_HZ;
+	if (hz != priv->sampling_hz) {
+		priv->sampling_hz = hz;
+		iio_hrtimer_set_sampling_frequency(priv->sw_trigger, hz);
+	}
+
+	spin_unlock_irqrestore(&priv->busy_lock, flags);
+}
+EXPORT_SYMBOL_GPL(ev3_pru_tacho_set_busy);
 
 static int ev3_tacho_rpmsg_cb(struct rpmsg_device *rpdev, void *data, int len,
 			      void *p, u32 src)
@@ -341,6 +386,7 @@ static int ev3_tacho_rpmsg_probe(struct rpmsg_device *rpdev)
 	indio_dev->num_channels = ARRAY_SIZE(ev3_tacho_rpmsg_channels);
 
 	init_completion(&priv->completion);
+	spin_lock_init(&priv->busy_lock);
 
 	dev_set_drvdata(dev, priv);
 
@@ -372,7 +418,8 @@ static int ev3_tacho_rpmsg_probe(struct rpmsg_device *rpdev)
 	if (IS_ERR(priv->sw_trigger))
 		return PTR_ERR(priv->sw_trigger);
 
-	iio_hrtimer_set_sampling_frequency(priv->sw_trigger, 500);
+	priv->sampling_hz = EV3_PRU_TACHO_BUSY_HZ;
+	iio_hrtimer_set_sampling_frequency(priv->sw_trigger, priv->sampling_hz);
 
 	/* Consumers start the buffer as soon as the device is registered. */
 	ret = iio_trigger_set_immutable(indio_dev, priv->sw_trigger->trigger);
