@@ -291,9 +291,11 @@ static int legoev3_motor_tacho_cb(const void *data, void *p)
 {
 	struct legoev3_motor_data *ev3_tm = p;
 	const int *values = data;
-	int duty_cycle = ev3_tm->duty_cycle;
+	int duty_cycle;
 
 	down_write(&ev3_tm->lock);
+
+	duty_cycle = ev3_tm->duty_cycle;
 
 	/* new tacho driver counts in 4x mode, but this driver expects 2x */
 	ev3_tm->position = values[0] / 2;
@@ -554,8 +556,6 @@ static int legoev3_motor_probe(struct lego_device *ldev)
 	}
 
 	ev3_tm->ldev = ldev;
-	/* The first sample reports the real state. */
-	ev3_tm->busy = true;
 
 	ev3_tm->tm.driver_name = ldev->entry_id->name;
 	ev3_tm->tm.address = ldev->port->address;
@@ -568,6 +568,9 @@ static int legoev3_motor_probe(struct lego_device *ldev)
 	init_rwsem(&ev3_tm->lock);
 	INIT_WORK(&ev3_tm->notify_position_ramp_down_work,
 		  legoev3_motor_notify_position_ramp_down_work);
+
+	/* The first sample drops the rate if the motor is still idle. */
+	set_busy(ev3_tm, true);
 
 	err = register_tacho_motor(&ev3_tm->tm, &ldev->dev);
 
@@ -595,6 +598,7 @@ static int legoev3_motor_probe(struct lego_device *ldev)
 	return 0;
 
 err_free_cb_buffers:
+	set_busy(ev3_tm, false);
 	iio_channel_release_all_cb(ev3_tm->cb_buffers);
 
 	return err;

@@ -87,7 +87,8 @@ struct ev3_tacho_rpmsg_data {
 	struct rpmsg_device *rpdev;
 	struct completion completion;
 	u32 last_value;
-	spinlock_t busy_lock; /* protects busy_channels and sampling_hz */
+	/* protects busy_channels, sampling_hz and the use of sw_trigger */
+	spinlock_t busy_lock;
 	u32 busy_channels;
 	unsigned long sampling_hz;
 };
@@ -115,7 +116,8 @@ void ev3_pru_tacho_set_busy(struct iio_dev *indio_dev, unsigned int channel,
 		priv->busy_channels &= ~BIT(channel);
 
 	hz = priv->busy_channels ? EV3_PRU_TACHO_BUSY_HZ : EV3_PRU_TACHO_IDLE_HZ;
-	if (hz != priv->sampling_hz) {
+	/* A motor can outlive the trigger when the PRU stops. */
+	if (priv->sw_trigger && hz != priv->sampling_hz) {
 		priv->sampling_hz = hz;
 		iio_hrtimer_set_sampling_frequency(priv->sw_trigger, hz);
 	}
@@ -450,6 +452,8 @@ static void ev3_tacho_rpmsg_remove(struct rpmsg_device *rpdev)
 {
 	struct device *dev = &rpdev->dev;
 	struct ev3_tacho_rpmsg_data *priv = dev_get_drvdata(dev);
+	struct iio_sw_trigger *sw_trigger = priv->sw_trigger;
+	unsigned long flags;
 
 	/*
 	 * Need to manually call this now to prevent crash. If we don't rproc
@@ -458,7 +462,12 @@ static void ev3_tacho_rpmsg_remove(struct rpmsg_device *rpdev)
 	 * removed and the PRU will be instructed to stop sending messages.
 	 */
 	iio_device_unregister(priv->indio_dev);
-	iio_sw_trigger_destroy(priv->sw_trigger);
+
+	spin_lock_irqsave(&priv->busy_lock, flags);
+	priv->sw_trigger = NULL;
+	spin_unlock_irqrestore(&priv->busy_lock, flags);
+
+	iio_sw_trigger_destroy(sw_trigger);
 
 	dev_info(&rpdev->dev, "rpmsg sample client driver is removed\n");
 }
