@@ -477,7 +477,7 @@ static inline void SetDuty(UBYTE Port, ULONG Duty)
 {
 	pwm_set_relative_duty_cycle(&Device1Lms2012Compat->out_pwm_states[Port],
 				    Duty, MAX_POWER);
-	pwm_apply_state(Device1Lms2012Compat->out_pwms[Port],
+	pwm_apply_atomic(Device1Lms2012Compat->out_pwms[Port],
 			&Device1Lms2012Compat->out_pwm_states[Port]);
 }
 
@@ -1634,14 +1634,15 @@ static ssize_t Device1Write(struct file *File, const char *Buffer, size_t Count,
 			    loff_t *Data)
 {
 
-	SBYTE Buf[20];
+	SBYTE Buf[20] = { 0 };
 	int Lng = 0;
 	UBYTE Tmp;
-	int ret;
 
-	ret = copy_from_user(Buf, Buffer, Count);
-	if (ret < 0)
-		return ret;
+	if (Count > sizeof(Buf))
+		return -EINVAL;
+
+	if (copy_from_user(Buf, Buffer, Count))
+		return -EFAULT;
 
 	switch ((UBYTE)(Buf[0])) {
 
@@ -2322,14 +2323,13 @@ static ssize_t Device1Read(struct file *File, char *Buffer, size_t Count,
 			   loff_t *Offset)
 {
 	char Buf[10];
-	int Lng, ret;
+	int Lng;
 
 	Lng = scnprintf(&Buf[0], Count, "%01u ", ReadyStatus);
 	Lng += scnprintf(&Buf[Lng], Count - Lng, "%01u ", TestStatus);
 
-	ret = copy_to_user(Buffer, Buf, Lng);
-	if (ret < 0)
-		return ret;
+	if (copy_to_user(Buffer, Buf, Lng))
+		return -EFAULT;
 
 	return Lng;
 }
@@ -2435,7 +2435,7 @@ static int Device1Init(struct device * parent)
 	for (Tmp = 0; Tmp < OUTPUTS; Tmp++) {
 		Device1Lms2012Compat->out_pwm_states[Tmp].duty_cycle = 0;
 		Device1Lms2012Compat->out_pwm_states[Tmp].enabled = true;
-		pwm_apply_state(Device1Lms2012Compat->out_pwms[Tmp],
+		pwm_apply_atomic(Device1Lms2012Compat->out_pwms[Tmp],
 				&Device1Lms2012Compat->out_pwm_states[Tmp]);
 		OutputFloat(Tmp, OUTPUT_PORT_PIN6);
 		OutputFloat(Tmp, OUTPUT_PORT_PIN5R);
@@ -2595,15 +2595,13 @@ static ssize_t Device2Write(struct file *File, const char *Buffer, size_t Count,
 			    loff_t *Data)
 {
 	int Lng = 0;
-	SBYTE Buf[20];
-	int ret;
+	SBYTE Buf[20] = { 0 };
 
 	if (Count > 20)
 		return -EINVAL;
 
-	ret = copy_from_user(Buf, Buffer, Count);
-	if (ret < 0)
-		return ret;
+	if (copy_from_user(Buf, Buffer, Count))
+		return -EFAULT;
 
 	ReadyStatus |= Buf[0];   // Set Ready flag
 	TestStatus  |= Buf[0];   // Set Test flag
@@ -2657,7 +2655,7 @@ static int Device2Init(struct device *parent)
 
 	pTmp = (MOTORDATA*)((((unsigned long)kmalloc_ptr) + PAGE_SIZE - 1) & PAGE_MASK);
 	for (i = 0; i < NPAGES * PAGE_SIZE; i += PAGE_SIZE) {
-		SetPageReserved(virt_to_page(((unsigned long)pTmp) + i));
+		SetPageReserved(virt_to_page((void *)pTmp + i));
 	}
 	pMotor = pTmp;
 	memset(pMotor, 0, sizeof(MotorData));
@@ -2683,7 +2681,7 @@ static void Device2Exit(void)
 	pMotor = MotorData;
 	// free shared memory
 	for (i = 0; i < NPAGES * PAGE_SIZE; i+= PAGE_SIZE) {
-		ClearPageReserved(virt_to_page(((unsigned long)pTmp) + i));
+		ClearPageReserved(virt_to_page((void *)pTmp + i));
 	}
 
 	kfree(kmalloc_ptr);
@@ -2705,8 +2703,8 @@ static int d_pwm_probe(struct platform_device *pdev)
 
 	// Setup timer irq
 	Device1Time = ktime_set(0, SOFT_TIMER_SETUP);
-	hrtimer_init(&Device1Timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	Device1Timer.function = Device1TimerInterrupt1;
+	hrtimer_setup(&Device1Timer, Device1TimerInterrupt1, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL);
 	hrtimer_start(&Device1Timer, Device1Time, HRTIMER_MODE_REL);
 
 	pr_info("d_pwm registered\n");
