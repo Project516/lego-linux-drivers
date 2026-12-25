@@ -21,6 +21,7 @@
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/preempt.h>
 #include <linux/rcupdate.h>
 #include <linux/rpmsg.h>
 #include <linux/spinlock.h>
@@ -30,10 +31,11 @@
 
 /*
  * Every sample wakes a thread, and 500 of them per second use about a quarter
- * of the CPU. Only a motor that is under control needs that rate.
+ * of the CPU. Only a motor that is under control needs that rate. The motor driver
+ * reads the position and speed of the others when something asks for them.
  */
 #define EV3_PRU_TACHO_BUSY_HZ	500
-#define EV3_PRU_TACHO_IDLE_HZ	100
+#define EV3_PRU_TACHO_IDLE_HZ	1
 
 /* from PRU */
 
@@ -127,6 +129,51 @@ void ev3_pru_tacho_set_busy(struct iio_dev *indio_dev, unsigned int channel,
 }
 EXPORT_SYMBOL_GPL(ev3_pru_tacho_set_busy);
 
+static int ev3_pru_tacho_get_freq(struct ev3_pru_tacho_remote_data *data,
+				  enum ev3_pru_tacho index)
+{
+	s32 head = data->head[index];
+	s32 tail;
+	s32 head_pos, tail_pos;
+	u32 head_time, tail_time;
+	u32 x = 0;
+
+	head_pos = data->position[index][head];
+	head_time = data->timestamp[index][head];
+
+	do {
+		/*
+		 * tacho counts are not equidistant, so we need to use multiple
+		 * of 4 to get accurate values
+		 */
+		x += 4;
+
+		tail = (head - x) & (EV3_PRU_TACHO_RING_BUF_SIZE - 1);
+
+		tail_pos = data->position[index][tail];
+		tail_time = data->timestamp[index][tail];
+
+		if (head_pos == tail_pos)
+			return 0;
+
+		/*
+		 * we need delta_t to be >= 20ms to be reasonably accurate.
+		 * timer is 24MHz, thus * 3 / 125 converts to ns
+		 */
+		if (head_time - tail_time >= 20 * NSEC_PER_MSEC * 3 / 125)
+			break;
+	} while (x < 64);
+
+	/* avoid divide by 0 - motor probably hasn't moved yet */
+	if (head_time == tail_time)
+		return 0;
+
+	/* timer is 24MHz */
+	return div_s64((s64)(head_pos - tail_pos) * 24000000,
+			head_time - tail_time);
+	
+}
+
 static struct ev3_pru_tacho_remote_data __rcu *ev3_pru_tacho_data;
 
 /**
@@ -151,6 +198,31 @@ bool ev3_pru_tacho_get_count(unsigned int channel, s32 *count)
 	return true;
 }
 EXPORT_SYMBOL_GPL(ev3_pru_tacho_get_count);
+
+/**
+ * ev3_pru_tacho_get_speed - read the speed of a motor in any context
+ * @channel: The motor channel.
+ * @speed: The speed in counts per second, see ev3_pru_tacho_get_count().
+ *
+ * Return: false when the PRU does not run.
+ */
+bool ev3_pru_tacho_get_speed(unsigned int channel, s32 *speed)
+{
+	struct ev3_pru_tacho_remote_data *data;
+
+	guard(rcu)();
+
+	data = rcu_dereference(ev3_pru_tacho_data);
+	if (!data)
+		return false;
+
+	/* During a long preemption, the PRU would overwrite the older entries. */
+	scoped_guard(preempt)
+		*speed = ev3_pru_tacho_get_freq(data, channel);
+
+	return true;
+}
+EXPORT_SYMBOL_GPL(ev3_pru_tacho_get_speed);
 
 static int ev3_tacho_rpmsg_cb(struct rpmsg_device *rpdev, void *data, int len,
 			      void *p, u32 src)
@@ -203,51 +275,6 @@ static void ev3_pru_led_init_one(struct ev3_tacho_rpmsg_data *priv,
 	if (ret < 0) {
 		dev_warn(dev, "Failed to register led %d (%d)\n", pwm, ret);
 	}
-}
-
-static int ev3_pru_tacho_get_freq(struct ev3_pru_tacho_remote_data *data,
-				  enum ev3_pru_tacho index)
-{
-	s32 head = data->head[index];
-	s32 tail;
-	s32 head_pos, tail_pos;
-	u32 head_time, tail_time;
-	u32 x = 0;
-
-	head_pos = data->position[index][head];
-	head_time = data->timestamp[index][head];
-
-	do {
-		/*
-		 * tacho counts are not equidistant, so we need to use multiple
-		 * of 4 to get accurate values
-		 */
-		x += 4;
-
-		tail = (head - x) & (EV3_PRU_TACHO_RING_BUF_SIZE - 1);
-
-		tail_pos = data->position[index][tail];
-		tail_time = data->timestamp[index][tail];
-
-		if (head_pos == tail_pos)
-			return 0;
-
-		/*
-		 * we need delta_t to be >= 20ms to be reasonably accurate.
-		 * timer is 24MHz, thus * 3 / 125 converts to ns
-		 */
-		if (head_time - tail_time >= 20 * NSEC_PER_MSEC * 3 / 125)
-			break;
-	} while (x < 64);
-
-	/* avoid divide by 0 - motor probably hasn't moved yet */
-	if (head_time == tail_time)
-		return 0;
-
-	/* timer is 24MHz */
-	return div_s64((s64)(head_pos - tail_pos) * 24000000,
-			head_time - tail_time);
-	
 }
 
 static irqreturn_t ev3_pru_tacho_trigger_handler(int irq, void *p)
