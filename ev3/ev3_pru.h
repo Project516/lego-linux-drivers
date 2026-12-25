@@ -11,6 +11,7 @@ struct iio_dev;
 void ev3_pru_tacho_set_busy(struct iio_dev *indio_dev, unsigned int channel,
 			    bool busy);
 bool ev3_pru_tacho_get_count(unsigned int channel, s32 *count);
+bool ev3_pru_tacho_get_speed(unsigned int channel, s32 *speed);
 #else
 static inline void ev3_pru_tacho_set_busy(struct iio_dev *indio_dev,
 					  unsigned int channel, bool busy)
@@ -18,6 +19,11 @@ static inline void ev3_pru_tacho_set_busy(struct iio_dev *indio_dev,
 }
 
 static inline bool ev3_pru_tacho_get_count(unsigned int channel, s32 *count)
+{
+	return false;
+}
+
+static inline bool ev3_pru_tacho_get_speed(unsigned int channel, s32 *speed)
 {
 	return false;
 }

@@ -100,6 +100,24 @@ static void update_busy(struct legoev3_motor_data *ev3_tm)
 	set_busy(ev3_tm, ev3_tm->state == STATE_RUNNING || ev3_tm->hold_pid_ena);
 }
 
+/*
+ * Samples are rare while the motor is idle, but it can still turn.
+ *
+ * note: must be called with ev3_tm->lock held for writing
+ */
+static void refresh_tacho(struct legoev3_motor_data *ev3_tm)
+{
+	struct iio_channel *channels = iio_channel_cb_get_channels(ev3_tm->cb_buffers);
+	unsigned int channel = channels[0].channel->channel;
+	s32 value;
+
+	/* the tacho driver counts in 4x mode, but this driver expects 2x */
+	if (ev3_pru_tacho_get_count(channel, &value))
+		ev3_tm->position = value / 2;
+	if (ev3_pru_tacho_get_speed(channel, &value))
+		ev3_tm->speed = value / 2;
+}
+
 /* note: must be called with ev3_tm->lock held for writing */
 static void set_duty_cycle(struct legoev3_motor_data *ev3_tm, int duty_cycle)
 {
@@ -176,6 +194,7 @@ static int legoev3_motor_stop(void *context, enum tm_stop_action action)
 
 	down_write(&ev3_tm->lock);
 
+	refresh_tacho(ev3_tm);
 	ret = __legoev3_motor_stop(ev3_tm, action);
 	update_busy(ev3_tm);
 
@@ -196,6 +215,7 @@ static int legoev3_motor_reset(void *context)
 
 	down_write(&ev3_tm->lock);
 
+	refresh_tacho(ev3_tm);
 	__legoev3_motor_stop(ev3_tm, TM_STOP_ACTION_COAST);
 
 	ev3_tm->position_sp		= 0;
@@ -339,11 +359,12 @@ static int legoev3_motor_get_position(void *context, int *position)
 {
 	struct legoev3_motor_data *ev3_tm = context;
 
-	down_read(&ev3_tm->lock);
+	down_write(&ev3_tm->lock);
 
+	refresh_tacho(ev3_tm);
 	*position = ev3_tm->position + ev3_tm->position_offset;
 
-	up_read(&ev3_tm->lock);
+	up_write(&ev3_tm->lock);
 
 	return 0;
 }
@@ -359,6 +380,7 @@ static int legoev3_motor_set_position(void *context, int position)
 
 	down_write(&ev3_tm->lock);
 
+	refresh_tacho(ev3_tm);
 	ev3_tm->position_offset = position - ev3_tm->position;
 	ev3_tm->position_sp = position;
 
@@ -431,11 +453,12 @@ static int legoev3_motor_get_speed(void *context, int *speed)
 {
 	struct legoev3_motor_data *ev3_tm = context;
 
-	down_read(&ev3_tm->lock);
+	down_write(&ev3_tm->lock);
 
+	refresh_tacho(ev3_tm);
 	*speed = ev3_tm->speed;
 
-	up_read(&ev3_tm->lock);
+	up_write(&ev3_tm->lock);
 
 	return 0;
 }
@@ -465,6 +488,7 @@ static int legoev3_motor_run_to_pos(void *context, int pos, int speed,
 
 	down_write(&ev3_tm->lock);
 
+	refresh_tacho(ev3_tm);
 	speed = abs(speed);
 	if (ev3_tm->position + ev3_tm->position_offset > pos)
 		speed *= -1;
